@@ -5,6 +5,7 @@ import static org.junit.Assert.*;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 import org.junit.After;
 import org.junit.AfterClass;
@@ -27,7 +28,7 @@ import com.acertainbookstore.utils.BookStoreException;
 
 /**
  * {@link BookStoreTest} tests the {@link BookStore} interface.
- * 
+ *
  * @see BookStore
  */
 public class BookStoreTest {
@@ -36,7 +37,7 @@ public class BookStoreTest {
 	private static final int TEST_ISBN = 3044560;
 
 	/** The Constant NUM_COPIES. */
-	private static final int NUM_COPIES = 5;
+	private static final int NUM_COPIES = 500;
 
 	/** The local test. */
 	private static boolean localTest = true;
@@ -44,7 +45,7 @@ public class BookStoreTest {
 	/** Single lock test */
 	private static boolean singleLock = false;
 
-	
+
 	/** The store manager. */
 	private static StockManager storeManager;
 
@@ -59,7 +60,7 @@ public class BookStoreTest {
 		try {
 			String localTestProperty = System.getProperty(BookStoreConstants.PROPERTY_KEY_LOCAL_TEST);
 			localTest = (localTestProperty != null) ? Boolean.parseBoolean(localTestProperty) : localTest;
-			
+
 			String singleLockProperty = System.getProperty(BookStoreConstants.PROPERTY_KEY_SINGLE_LOCK);
 			singleLock = (singleLockProperty != null) ? Boolean.parseBoolean(singleLockProperty) : singleLock;
 
@@ -361,6 +362,165 @@ public class BookStoreTest {
 		List<StockBook> booksInStorePostTest = storeManager.getBooks();
 		assertTrue(booksInStorePreTest.containsAll(booksInStorePostTest)
 				&& booksInStorePreTest.size() == booksInStorePostTest.size());
+	}
+
+	/**
+	 * Test1: Tests that no conflicting writes are being made
+	 *
+	 * @throws BookStoreException
+	 *             the book store exception
+	 */
+	@Test
+	public void test1AtomicWrites() throws BookStoreException, InterruptedException {
+		Set<StockBook> booksAdded = new HashSet<StockBook>();
+		booksAdded.add(getDefaultBook());
+
+		Set<StockBook> booksToAdd = new HashSet<StockBook>();
+		booksToAdd.add(new ImmutableStockBook(TEST_ISBN + 1, "The Art of Computer Programming", "Donald Knuth",
+				(float) 300, NUM_COPIES, 0, 0, 0, false));
+		booksToAdd.add(new ImmutableStockBook(TEST_ISBN + 2, "The C Programming Language",
+				"Dennis Ritchie and Brian Kerninghan", (float) 50, NUM_COPIES, 0, 0, 0, false));
+
+		booksAdded.addAll(booksToAdd);
+
+		storeManager.addBooks(booksToAdd);
+
+		Set<BookCopy> booksToBuy = new HashSet<BookCopy>();
+		booksToBuy.add(new BookCopy(TEST_ISBN, 1));
+		booksToBuy.add(new BookCopy(TEST_ISBN + 1, 1));
+		booksToBuy.add(new BookCopy(TEST_ISBN + 2, 1));
+
+		// C1 thread that buys NUM_COPIES times
+		AtomicBoolean threadFailed = new AtomicBoolean(false);
+		Thread C1Thread = new Thread(() -> {
+			try {
+				for (int i = 0; i < NUM_COPIES; i++) {
+					client.buyBooks(booksToBuy);
+					}
+			} catch (BookStoreException e) {
+				threadFailed.set(true);
+			}
+		});
+
+		// C2 thread that adds copies NUM_COPIES times
+		Thread C2Thread = new Thread(() -> {
+			try {
+				for (int i = 0; i < NUM_COPIES; i++) {
+					storeManager.addCopies(booksToBuy);
+				}
+			} catch (BookStoreException e) {
+				threadFailed.set(true);
+			}
+		});
+
+		// await both threads to be done
+		C1Thread.start();
+		C2Thread.start();
+		C1Thread.join();
+		C2Thread.join();
+		assertFalse(threadFailed.get());
+
+		// that the set ends with NUM_COPIES in stock
+		List<StockBook> listBooks = storeManager.getBooks();
+		assertTrue(listBooks.containsAll(booksAdded) && listBooks.size() == booksAdded.size());
+		for  (StockBook book : listBooks) {
+            assertEquals(NUM_COPIES, book.getNumCopies());
+		}
+	}
+
+	/**
+	 * Test2: Tests that all snapshots gotten by getBooks are consistent
+	 *
+	 * @throws BookStoreException
+	 *             the book store exception
+	 */
+	@Test
+	public void test2ConsistentSnapshots() throws BookStoreException, InterruptedException {
+		Set<StockBook> booksAdded = new HashSet<StockBook>();
+		booksAdded.add(getDefaultBook());
+
+		Set<StockBook> booksToAdd = new HashSet<StockBook>();
+		booksToAdd.add(new ImmutableStockBook(TEST_ISBN + 1, "The Art of Computer Programming", "Donald Knuth",
+				(float) 300, NUM_COPIES, 0, 0, 0, false));
+		booksToAdd.add(new ImmutableStockBook(TEST_ISBN + 2, "The C Programming Language",
+				"Dennis Ritchie and Brian Kerninghan", (float) 50, NUM_COPIES, 0, 0, 0, false));
+
+		booksAdded.addAll(booksToAdd);
+
+		storeManager.addBooks(booksToAdd);
+
+		Set<BookCopy> booksToBuy = new HashSet<BookCopy>();
+		booksToBuy.add(new BookCopy(TEST_ISBN, 1));
+		booksToBuy.add(new BookCopy(TEST_ISBN + 1, 1));
+		booksToBuy.add(new BookCopy(TEST_ISBN + 2, 1));
+
+		// C1 thread that buys and then adds
+		AtomicBoolean threadFailed = new AtomicBoolean(false);
+		AtomicBoolean stopWriter = new AtomicBoolean(false);
+		Thread C1Thread = new Thread(() -> {
+			try {
+                while (!stopWriter.get()) {
+					client.buyBooks(booksToBuy);
+					storeManager.addCopies(booksToBuy);
+				}
+            } catch (BookStoreException e) {
+				threadFailed.set(true);
+			}
+
+		});
+
+		// C2 thread that calls getbooks ensuring that all books have the same number of copies
+		// and its either NUM_COPIES or NUM_COPIES -1
+		// repeat a number of times
+		Thread C2Thread = new Thread(() -> {
+			try {
+                for  (int i = 0; i < NUM_COPIES * 100; i++) {
+					List<StockBook> listBooks = storeManager.getBooks();
+					assertTrue(listBooks.containsAll(booksAdded) && listBooks.size() == booksAdded.size());
+					Integer copiesInSnapshot = null;
+					for  (StockBook book : listBooks) {
+						if (copiesInSnapshot == null) {
+							copiesInSnapshot = book.getNumCopies();
+							assertTrue(copiesInSnapshot == NUM_COPIES ||  copiesInSnapshot == NUM_COPIES - 1 );
+						} else {
+							assertEquals((int) copiesInSnapshot,book.getNumCopies());
+						}
+					}
+				}
+            }  catch (BookStoreException e) {
+				threadFailed.set(true);
+			}
+		});
+
+		// when C2 is done, C1 can be killed
+		C1Thread.start();
+		C2Thread.start();
+		C2Thread.join();
+		stopWriter.set(true);
+		C1Thread.join();
+		assertFalse(threadFailed.get());
+	}
+
+	/**
+	 * Test3:
+	 *
+	 * @throws BookStoreException
+	 *             the book store exception
+	 */
+	@Test
+	public void test3() throws BookStoreException {
+
+	}
+
+	/**
+	 * Test4:
+	 *
+	 * @throws BookStoreException
+	 *             the book store exception
+	 */
+	@Test
+	public void test4() throws BookStoreException {
+
 	}
 
 	/**
