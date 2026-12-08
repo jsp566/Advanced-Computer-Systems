@@ -2,10 +2,13 @@ package com.acertainbookstore.client.tests;
 
 import static org.junit.Assert.*;
 
+import java.util.ArrayList;
 import java.util.HashSet;
 import java.util.List;
 import java.util.Set;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.concurrent.atomic.AtomicInteger;
 
 import org.junit.After;
 import org.junit.AfterClass;
@@ -37,13 +40,16 @@ public class BookStoreTest {
 	private static final int TEST_ISBN = 3044560;
 
 	/** The Constant NUM_COPIES. */
-	private static final int NUM_COPIES = 500;
+	private static final int NUM_COPIES = 5;
 
 	/** The local test. */
 	private static boolean localTest = true;
 
 	/** Single lock test */
 	private static boolean singleLock = false;
+
+	/** Concurrency parameter */
+	private static final int CONCURRENCY_PARAM = 5000;
 
 
 	/** The store manager. */
@@ -372,43 +378,50 @@ public class BookStoreTest {
 	 */
 	@Test
 	public void test1AtomicWrites() throws BookStoreException, InterruptedException {
-		Set<StockBook> booksAdded = new HashSet<StockBook>();
-		booksAdded.add(getDefaultBook());
 
+		storeManager.removeAllBooks();
 		Set<StockBook> booksToAdd = new HashSet<StockBook>();
 		booksToAdd.add(new ImmutableStockBook(TEST_ISBN + 1, "The Art of Computer Programming", "Donald Knuth",
-				(float) 300, NUM_COPIES, 0, 0, 0, false));
+				(float) 300, CONCURRENCY_PARAM, 0, 0, 0, false));
 		booksToAdd.add(new ImmutableStockBook(TEST_ISBN + 2, "The C Programming Language",
-				"Dennis Ritchie and Brian Kerninghan", (float) 50, NUM_COPIES, 0, 0, 0, false));
+				"Dennis Ritchie and Brian Kerninghan", (float) 50, CONCURRENCY_PARAM, 0, 0, 0, false));
 
+		Set<StockBook> booksAdded = new HashSet<StockBook>();
 		booksAdded.addAll(booksToAdd);
 
 		storeManager.addBooks(booksToAdd);
 
 		Set<BookCopy> booksToBuy = new HashSet<BookCopy>();
-		booksToBuy.add(new BookCopy(TEST_ISBN, 1));
 		booksToBuy.add(new BookCopy(TEST_ISBN + 1, 1));
 		booksToBuy.add(new BookCopy(TEST_ISBN + 2, 1));
 
-		// C1 thread that buys NUM_COPIES times
 		AtomicBoolean threadFailed = new AtomicBoolean(false);
+		int threadCount = 2;
+		CountDownLatch ready = new CountDownLatch(threadCount);
+		CountDownLatch start = new CountDownLatch(1);
+
+		// C1 thread that buys NUM_COPIES times
 		Thread C1Thread = new Thread(() -> {
+			ready.countDown();
 			try {
-				for (int i = 0; i < NUM_COPIES; i++) {
+				start.await();
+				for (int i = 0; i < CONCURRENCY_PARAM; i++) {
 					client.buyBooks(booksToBuy);
 					}
-			} catch (BookStoreException e) {
+			} catch (BookStoreException | InterruptedException e) {
 				threadFailed.set(true);
 			}
 		});
 
 		// C2 thread that adds copies NUM_COPIES times
 		Thread C2Thread = new Thread(() -> {
+			ready.countDown();
 			try {
-				for (int i = 0; i < NUM_COPIES; i++) {
+				start.await();
+				for (int i = 0; i < CONCURRENCY_PARAM; i++) {
 					storeManager.addCopies(booksToBuy);
 				}
-			} catch (BookStoreException e) {
+			} catch (BookStoreException | InterruptedException e) {
 				threadFailed.set(true);
 			}
 		});
@@ -416,15 +429,17 @@ public class BookStoreTest {
 		// await both threads to be done
 		C1Thread.start();
 		C2Thread.start();
+		ready.await();
+		start.countDown();
 		C1Thread.join();
 		C2Thread.join();
 		assertFalse(threadFailed.get());
 
-		// that the set ends with NUM_COPIES in stock
+		// that the set ends with CONCURRENCY_PARAM in stock
 		List<StockBook> listBooks = storeManager.getBooks();
 		assertTrue(listBooks.containsAll(booksAdded) && listBooks.size() == booksAdded.size());
 		for  (StockBook book : listBooks) {
-            assertEquals(NUM_COPIES, book.getNumCopies());
+            assertEquals(CONCURRENCY_PARAM, book.getNumCopies());
 		}
 	}
 
@@ -454,16 +469,22 @@ public class BookStoreTest {
 		booksToBuy.add(new BookCopy(TEST_ISBN + 1, 1));
 		booksToBuy.add(new BookCopy(TEST_ISBN + 2, 1));
 
-		// C1 thread that buys and then adds
 		AtomicBoolean threadFailed = new AtomicBoolean(false);
 		AtomicBoolean stopWriter = new AtomicBoolean(false);
+		int threadCount = 2;
+		CountDownLatch ready = new CountDownLatch(threadCount);
+		CountDownLatch start = new CountDownLatch(1);
+
+		// C1 thread that buys and then adds
 		Thread C1Thread = new Thread(() -> {
+			ready.countDown();
 			try {
+				start.await();
                 while (!stopWriter.get()) {
 					client.buyBooks(booksToBuy);
 					storeManager.addCopies(booksToBuy);
 				}
-            } catch (BookStoreException e) {
+            } catch (BookStoreException | InterruptedException e) {
 				threadFailed.set(true);
 			}
 
@@ -473,8 +494,10 @@ public class BookStoreTest {
 		// and its either NUM_COPIES or NUM_COPIES -1
 		// repeat a number of times
 		Thread C2Thread = new Thread(() -> {
+			ready.countDown();
 			try {
-                for  (int i = 0; i < NUM_COPIES * 100; i++) {
+				start.await();
+                for  (int i = 0; i < CONCURRENCY_PARAM; i++) {
 					List<StockBook> listBooks = storeManager.getBooks();
 					assertTrue(listBooks.containsAll(booksAdded) && listBooks.size() == booksAdded.size());
 					Integer copiesInSnapshot = null;
@@ -487,7 +510,7 @@ public class BookStoreTest {
 						}
 					}
 				}
-            }  catch (BookStoreException e) {
+            }  catch (BookStoreException | InterruptedException e) {
 				threadFailed.set(true);
 			}
 		});
@@ -495,6 +518,8 @@ public class BookStoreTest {
 		// when C2 is done, C1 can be killed
 		C1Thread.start();
 		C2Thread.start();
+		ready.await();
+		start.countDown();
 		C2Thread.join();
 		stopWriter.set(true);
 		C1Thread.join();
@@ -502,24 +527,176 @@ public class BookStoreTest {
 	}
 
 	/**
-	 * Test3:
+	 * Test3: Duplicate buy books
 	 *
 	 * @throws BookStoreException
 	 *             the book store exception
 	 */
 	@Test
-	public void test3() throws BookStoreException {
+	public void test3DuplicateBuyBooks() throws BookStoreException, InterruptedException {
+		Set<BookCopy> booksToBuy = new HashSet<BookCopy>();
+		booksToBuy.add(new BookCopy(TEST_ISBN, 1));
 
+		AtomicBoolean threadFailed = new AtomicBoolean(false);
+		AtomicInteger success = new AtomicInteger(0);
+		AtomicInteger failed = new AtomicInteger(0);
+		int threadCount = CONCURRENCY_PARAM;
+		CountDownLatch ready = new CountDownLatch(threadCount);
+		CountDownLatch start = new CountDownLatch(1);
+
+		Runnable worker = () -> {
+			ready.countDown();
+			try {
+                start.await();
+				client.buyBooks(booksToBuy);
+				success.incrementAndGet();
+            } catch (BookStoreException e) {
+				failed.incrementAndGet();
+			} catch (InterruptedException e) {
+				threadFailed.set(true);
+			}
+		};
+
+		// start and run all threads
+		List<Thread> threads = new ArrayList<Thread>();
+		for (int i = 1; i <= threadCount; i++) {
+			Thread thread = new Thread(worker);
+			threads.add(thread);
+			thread.start();
+		}
+
+		ready.await();
+		start.countDown();
+
+		for  (Thread thread : threads) {
+			thread.join();
+		}
+
+		assertFalse(threadFailed.get());
+		// assert number of success is min of threadcount and num copies
+		Integer expectedSuccess = Math.min(threadCount, NUM_COPIES);
+		assertEquals(expectedSuccess.intValue(), success.get());
+
+		// assert number of fails is max of 0 and threadcount - num_copies
+		Integer expectedFailed = Math.max(0, threadCount - NUM_COPIES);
+		assertEquals(expectedFailed.intValue(), failed.get());
+
+		// assert num copies left is max of 0 and numcopies - thread count
+		Integer expectedLeft = Math.max(0, NUM_COPIES - threadCount);
+		List<StockBook> listBooks = storeManager.getBooks();
+		assertTrue(listBooks.size() == 1);
+		StockBook bookInList = listBooks.get(0);
+		assertEquals(bookInList.getISBN(), TEST_ISBN);
+		assertEquals(expectedLeft.intValue(), bookInList.getNumCopies());
 	}
 
 	/**
-	 * Test4:
+	 * Test4: Duplicate addbook
 	 *
 	 * @throws BookStoreException
 	 *             the book store exception
 	 */
 	@Test
-	public void test4() throws BookStoreException {
+	public void test4DuplicateAddBooks() throws BookStoreException, InterruptedException {
+		storeManager.removeAllBooks();
+		Set<StockBook> booksToAdd = new HashSet<StockBook>();
+		booksToAdd.add(new ImmutableStockBook(TEST_ISBN + 1, "The Art of Computer Programming", "Donald Knuth",
+				(float) 300, NUM_COPIES, 0, 0, 0, false));
+
+		AtomicBoolean threadFailed = new AtomicBoolean(false);
+		AtomicInteger success = new AtomicInteger(0);
+		AtomicInteger failed = new AtomicInteger(0);
+		int threadCount = CONCURRENCY_PARAM;
+		CountDownLatch ready = new CountDownLatch(threadCount);
+		CountDownLatch start = new CountDownLatch(1);
+
+		Runnable worker = () -> {
+			ready.countDown();
+			try {
+				start.await();
+				storeManager.addBooks(booksToAdd);
+				success.incrementAndGet();
+			} catch (BookStoreException e) {
+				failed.incrementAndGet();
+			} catch (InterruptedException e) {
+				threadFailed.set(true);
+			}
+		};
+
+		// start and run all threads
+		List<Thread> threads = new ArrayList<Thread>();
+		for (int i = 1; i <= threadCount; i++) {
+			Thread thread = new Thread(worker);
+			threads.add(thread);
+			thread.start();
+		}
+
+		ready.await();
+		start.countDown();
+
+		for  (Thread thread : threads) {
+			thread.join();
+		}
+
+		assertFalse(threadFailed.get());
+		assertEquals(1, success.get());
+		assertEquals(CONCURRENCY_PARAM - 1, failed.get());
+
+
+		List<StockBook> listBooks = storeManager.getBooks();
+		assertEquals(1, listBooks.size());
+		StockBook bookInList = listBooks.get(0);
+		assertEquals(TEST_ISBN + 1, bookInList.getISBN());
+		assertEquals(NUM_COPIES, bookInList.getNumCopies());
+	}
+
+	/**
+	 * Test5: Duplicate addbookCopies
+	 *
+	 * @throws BookStoreException
+	 *             the book store exception
+	 */
+	@Test
+	public void test5DuplicateAddCopies() throws BookStoreException, InterruptedException {
+		Set<BookCopy> booksToAdd = new HashSet<BookCopy>();
+		booksToAdd.add(new BookCopy(TEST_ISBN, 1));
+
+		AtomicBoolean threadFailed = new AtomicBoolean(false);
+		int threadCount = CONCURRENCY_PARAM;
+		CountDownLatch ready = new CountDownLatch(threadCount);
+		CountDownLatch start = new CountDownLatch(1);
+
+		Runnable worker = () -> {
+			ready.countDown();
+			try {
+				start.await();
+				storeManager.addCopies(booksToAdd);
+			} catch (BookStoreException | InterruptedException e) {
+				threadFailed.set(true);
+			}
+		};
+
+		// start and run all threads
+		List<Thread> threads = new ArrayList<Thread>();
+		for (int i = 1; i <= threadCount; i++) {
+			Thread thread = new Thread(worker);
+			threads.add(thread);
+			thread.start();
+		}
+
+		ready.await();
+		start.countDown();
+
+		for  (Thread thread : threads) {
+			thread.join();
+		}
+
+		assertFalse(threadFailed.get());
+		List<StockBook> listBooks = storeManager.getBooks();
+		assertEquals(1, listBooks.size());
+		StockBook bookInList = listBooks.get(0);
+		assertEquals(TEST_ISBN, bookInList.getISBN());
+		assertEquals(NUM_COPIES + CONCURRENCY_PARAM, bookInList.getNumCopies());
 
 	}
 
